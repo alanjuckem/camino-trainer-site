@@ -1,0 +1,68 @@
+# Camino Trainer: finds cafés, shops and drinking water between Sarria and Santiago.
+# Every Monday, and every day in September, it downloads the public OpenStreetMap
+# file for Galicia and saves the stops in places.json. The app reads that list.
+name: Food and water
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * 1'
+    - cron: '17 5 * 9 *'
+permissions:
+  contents: write
+concurrency: places
+jobs:
+  places:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the map of Galicia
+        run: curl -fsSL --retry 5 --retry-delay 30 -o /tmp/galicia.osm.pbf https://download.geofabrik.de/europe/spain/galicia/galicia-latest.osm.pbf
+      - name: Pick out the stops
+        run: |
+          python3 -m venv /tmp/tools
+          /tmp/tools/bin/pip install --quiet osmium
+          cat > /tmp/pick.py <<'EOF'
+          import json, sys
+          import osmium
+
+          SOUTH, WEST, NORTH, EAST = 42.75, -8.57, 42.95, -7.39
+          FOOD = {'cafe', 'bar', 'pub', 'restaurant', 'fast_food', 'drinking_water'}
+          SHOPS = {'supermarket', 'convenience', 'bakery', 'general', 'greengrocer'}
+          KEEP = ('amenity', 'shop', 'drinking_water', 'access', 'name')
+
+          found = []
+          stops = osmium.FileProcessor(sys.argv[1], osmium.osm.NODE | osmium.osm.WAY).with_locations()
+          for o in stops.with_filter(osmium.filter.KeyFilter('amenity', 'shop', 'drinking_water')):
+              tags = {k: o.tags[k] for k in KEEP if k in o.tags}
+              if tags.get('amenity') not in FOOD and tags.get('shop') not in SHOPS and tags.get('drinking_water') != 'yes':
+                  continue
+              if o.is_node():
+                  kind, lat, lon = 'node', o.lat, o.lon
+              else:
+                  points = [n for n in o.nodes if n.location.valid()]
+                  if not points:
+                      continue
+                  kind = 'way'
+                  lat = (min(n.lat for n in points) + max(n.lat for n in points)) / 2
+                  lon = (min(n.lon for n in points) + max(n.lon for n in points)) / 2
+              if SOUTH <= lat <= NORTH and WEST <= lon <= EAST:
+                  found.append({'type': kind, 'id': o.id, 'lat': round(lat, 5), 'lon': round(lon, 5), 'tags': tags})
+
+          print(f'Found {len(found)} stops')
+          if len(found) < int(sys.argv[3]):
+              sys.exit('Too few stops, so the old list stays.')
+          found.sort(key=lambda s: (s['type'], s['id']))
+          with open(sys.argv[2], 'w', encoding='utf-8') as f:
+              f.write('[\n' + ',\n'.join(json.dumps(s, ensure_ascii=False) for s in found) + '\n]\n')
+          EOF
+          /tmp/tools/bin/python /tmp/pick.py /tmp/galicia.osm.pbf places.json 100
+      - name: Save the list
+        run: |
+          git config user.name 'Camino Trainer'
+          git config user.email 'actions@users.noreply.github.com'
+          git add places.json
+          git diff --cached --quiet && echo 'Nothing changed' && exit 0
+          git commit -m 'Update food and water'
+          git pull --rebase
+          git push
